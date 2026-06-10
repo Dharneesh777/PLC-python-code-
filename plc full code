@@ -1,0 +1,791 @@
+import customtkinter as ctk
+import threading
+import time
+from datetime import datetime
+import sys
+import re
+from tkinter import filedialog
+
+M_MODBUS_OFFSET = 8192 
+
+try:
+    from pyModbusTCP.client import ModbusClient
+except ImportError:
+    print("Critical Error: 'pyModbusTCP' library missing. Execute 'pip install pyModbusTCP'.")
+    sys.exit(1)
+
+try:
+    import mysql.connector
+except ImportError:
+    print("Critical Error: 'mysql-connector-python' library missing. Execute 'pip install mysql-connector-python'.")
+    sys.exit(1)
+
+# NEW REPORT LIBRARIES FOR EXCEL & PDF
+
+try:
+    import pandas as pd
+except ImportError:
+    print("Critical Error: 'pandas' library missing. Execute 'pip install pandas openpyxl'.")
+    sys.exit(1)
+
+try:
+    from fpdf import FPDF
+except ImportError:
+    print("Critical Error: 'fpdf' library missing. Execute 'pip install fpdf'.")
+    sys.exit(1)
+
+ctk.set_appearance_mode("Dark")
+ctk.set_default_color_theme("blue")
+
+class PLCHMIApp(ctk.CTk):
+    def __init__(self):
+        super().__init__()
+
+        # MYSQL DATABASE CONFIGURATION
+        
+        self.db_host = "localhost"
+        self.db_user = "root"
+        self.db_password = "root"  
+        self.db_name = "plc_data"  
+
+        self.title("Industrial PLC Comms Terminal (Modbus TCP & SQL)")
+        self.geometry("1350x850") 
+        self.resizable(True, True)
+
+        self.plc = None
+        self.is_connected = False
+
+        self.tracking_ranges = []
+        self.live_box_labels = {}
+
+
+        self.val_volts = "---"
+        self.val_current = "---"
+        self.val_gas = "---"
+        self.val_parts = "---"
+        self.record_row_counter = 1
+
+        
+        self.grid_columnconfigure(0, weight=1, minsize=670)
+        self.grid_columnconfigure(1, weight=1, minsize=650)
+        self.grid_rowconfigure(0, weight=1)
+
+        
+        # LEFT SIDE: FRONTEND OPERATOR & TRACKING PANEL
+        
+        self.left_panel = ctk.CTkFrame(self, corner_radius=12, fg_color="#1E1E24")
+        self.left_panel.grid(row=0, column=0, padx=15, pady=15, sticky="nsew")
+        
+        lbl_frontend = ctk.CTkLabel(self.left_panel, text="OPERATOR HARDWARE TERMINAL", font=ctk.CTkFont(size=18, weight="bold"), text_color="#3B8ED0")
+        lbl_frontend.pack(pady=12)
+
+        
+        self.conn_frame = ctk.CTkFrame(self.left_panel, fg_color="#2A2A35", corner_radius=8)
+        self.conn_frame.pack(fill="x", padx=15, pady=8)
+
+        ctk.CTkLabel(self.conn_frame, text="IP Address:", font=ctk.CTkFont(size=13, weight="bold")).grid(row=0, column=0, padx=10, pady=12, sticky="w")
+        self.entry_ip = ctk.CTkEntry(self.conn_frame, width=130)
+        self.entry_ip.insert(0, "192.168.3.250")
+        self.entry_ip.grid(row=0, column=1, padx=5, pady=12)
+
+        ctk.CTkLabel(self.conn_frame, text="Port:", font=ctk.CTkFont(size=13, weight="bold")).grid(row=0, column=2, padx=10, pady=12, sticky="w")
+        self.entry_port = ctk.CTkEntry(self.conn_frame, width=65)
+        self.entry_port.insert(0, "502")
+        self.entry_port.grid(row=0, column=3, padx=5, pady=12)
+
+        self.btn_connect = ctk.CTkButton(self.conn_frame, text="Connect Link", width=110, font=ctk.CTkFont(weight="bold"), fg_color="#009726", hover_color="#218C30", command=self.toggle_connection)
+        self.btn_connect.grid(row=0, column=4, padx=12, pady=12)
+
+        
+        lbl_live = ctk.CTkLabel(self.left_panel, text="LIVE MEMORY TRACKER (REAL-TIME)", font=ctk.CTkFont(size=13, weight="bold"), text_color="#A9A9B4")
+        lbl_live.pack(pady=(10, 2))
+        
+        self.grid_scroll_container = ctk.CTkScrollableFrame(self.left_panel, height=320, fg_color="#141416", corner_radius=8)
+        self.grid_scroll_container.pack(fill="both", expand=True, padx=15, pady=5)
+        
+        prefixes = ['D', 'M', 'X', 'Y']
+        
+        for col_idx in range(4):
+            self.grid_scroll_container.grid_columnconfigure(col_idx, weight=1, uniform="tracker_col")
+
+        for col_idx, prefix in enumerate(prefixes):
+            header_text = f"{prefix} REGISTERS" if prefix in ['D'] else f"{prefix} CONTACTS"
+            lbl_hdr = ctk.CTkLabel(self.grid_scroll_container, text=header_text, font=ctk.CTkFont(size=11, weight="bold"), text_color="#3B8ED0")
+            lbl_hdr.grid(row=0, column=col_idx, pady=(8, 8))
+
+        for row_idx, i in enumerate(range(1, 11), start=1):
+            for col_idx, prefix in enumerate(prefixes):
+                addr = f"{prefix}{i}"
+                self.tracking_ranges.append(addr)
+                
+                box_frame = ctk.CTkFrame(self.grid_scroll_container, fg_color="#2A2A35", corner_radius=6, border_width=1, border_color="#3E3E4F")
+                box_frame.grid(row=row_idx, column=col_idx, padx=4, pady=4, sticky="nsew")
+                
+                lbl_addr = ctk.CTkLabel(box_frame, text=addr, font=ctk.CTkFont(size=11, weight="bold"), text_color="#A9A9B4")
+                lbl_addr.pack(pady=(2, 0))
+                
+                lbl_val = ctk.CTkLabel(box_frame, text="---", font=ctk.CTkFont(family="Courier", size=14, weight="bold"), text_color="#555555")
+                lbl_val.pack(pady=(0, 2))
+                
+                self.live_box_labels[addr] = lbl_val
+
+        
+        self.data_frame = ctk.CTkFrame(self.left_panel, fg_color="#2A2A35", corner_radius=8)
+        self.data_frame.pack(fill="x", padx=15, pady=15)
+
+        ctk.CTkLabel(self.data_frame, text="Device Target Address:", font=ctk.CTkFont(size=13, weight="bold")).grid(row=0, column=0, padx=15, pady=10, sticky="w")
+        self.entry_address = ctk.CTkEntry(self.data_frame, width=120)
+        self.entry_address.insert(0, "D100")
+        self.entry_address.grid(row=0, column=1, padx=15, pady=10, sticky="w")
+
+
+        ctk.CTkLabel(self.data_frame, text="Register Mode:", font=ctk.CTkFont(size=13)).grid(row=1, column=0, padx=15, pady=5, sticky="w")
+        self.combo_type = ctk.CTkComboBox(self.data_frame, values=["Word Register (D, R, W)", "Bit Contact (M, X, Y)"], width=180)
+        self.combo_type.grid(row=1, column=1, padx=15, pady=5, sticky="w")
+
+        self.btn_read = ctk.CTkButton(self.data_frame, text="READ FROM PLC", font=ctk.CTkFont(size=12, weight="bold"), fg_color="#8A0000", state="disabled", command=self.execute_read)
+        self.btn_read.grid(row=2, column=0, padx=15, pady=10, sticky="ew")
+        self.lbl_read_disp = ctk.CTkLabel(self.data_frame, text="---", font=ctk.CTkFont(size=20, weight="bold"), text_color="#5F9200")
+        self.lbl_read_disp.grid(row=2, column=1, padx=15, pady=10, sticky="w")
+
+        self.btn_write = ctk.CTkButton(self.data_frame, text="WRITE TO PLC", font=ctk.CTkFont(size=12, weight="bold"), fg_color="#FDFF6D", hover_color="#19BBEC", state="disabled", command=self.execute_write)
+        self.btn_write.grid(row=3, column=0, padx=15, pady=10, sticky="ew")
+        self.entry_write_val = ctk.CTkEntry(self.data_frame, width=120, placeholder_text="Value")
+        self.entry_write_val.grid(row=3, column=1, padx=15, pady=10, sticky="w")
+
+
+        
+        # RIGHT SIDE: PROCESS INSTRUMENTATION PANEL
+        
+        self.right_panel = ctk.CTkFrame(self, corner_radius=12, fg_color="#141416")
+        self.right_panel.grid(row=0, column=1, padx=15, pady=15, sticky="nsew")
+
+        
+        lbl_param_title = ctk.CTkLabel(self.right_panel, text="PROCESS PARAMETER MAPPING", font=ctk.CTkFont(size=16, weight="bold"), text_color="#911201")
+        lbl_param_title.pack(pady=(15, 5))
+
+        self.top_config_box = ctk.CTkFrame(self.right_panel, fg_color="#1E1E24", corner_radius=8, border_width=1, border_color="#2D2D35")
+        self.top_config_box.pack(fill="x", padx=20, pady=5)
+        self.top_config_box.grid_columnconfigure((0, 1, 2), weight=1, uniform="config_col")
+
+        ctk.CTkLabel(self.top_config_box, text="Metric Monitored", font=ctk.CTkFont(size=12, weight="bold"), text_color="#A9A9B4").grid(row=0, column=0, pady=8)
+        ctk.CTkLabel(self.top_config_box, text="Live Readout", font=ctk.CTkFont(size=12, weight="bold"), text_color="#A9A9B4").grid(row=0, column=1, pady=8)
+        ctk.CTkLabel(self.top_config_box, text="Assign Address", font=ctk.CTkFont(size=12, weight="bold"), text_color="#A9A9B4").grid(row=0, column=2, pady=8)
+
+        
+        ctk.CTkLabel(self.top_config_box, text="Voltage", font=ctk.CTkFont(size=13, weight="bold")).grid(row=1, column=0, padx=15, pady=6, sticky="w")
+        self.lbl_val_volts = ctk.CTkLabel(self.top_config_box, text="---", font=ctk.CTkFont(family="Courier", size=15, weight="bold"), text_color="#555555")
+        self.lbl_val_volts.grid(row=1, column=1, pady=6)
+        self.entry_addr_volts = ctk.CTkEntry(self.top_config_box, width=100, placeholder_text="e.g. D11")
+        self.entry_addr_volts.insert(0, "D11")
+        self.entry_addr_volts.grid(row=1, column=2, padx=15, pady=6)
+
+        ctk.CTkLabel(self.top_config_box, text="Current", font=ctk.CTkFont(size=13, weight="bold")).grid(row=2, column=0, padx=15, pady=6, sticky="w")
+        self.lbl_val_current = ctk.CTkLabel(self.top_config_box, text="---", font=ctk.CTkFont(family="Courier", size=15, weight="bold"), text_color="#555555")
+        self.lbl_val_current.grid(row=2, column=1, pady=6)
+        self.entry_addr_current = ctk.CTkEntry(self.top_config_box, width=100, placeholder_text="e.g. D12")
+        self.entry_addr_current.insert(0, "D12")
+        self.entry_addr_current.grid(row=2, column=2, padx=15, pady=6)
+
+        ctk.CTkLabel(self.top_config_box, text="Gas", font=ctk.CTkFont(size=13, weight="bold")).grid(row=3, column=0, padx=15, pady=6, sticky="w")
+        self.lbl_val_gas = ctk.CTkLabel(self.top_config_box, text="---", font=ctk.CTkFont(family="Courier", size=15, weight="bold"), text_color="#555555")
+        self.lbl_val_gas.grid(row=3, column=1, pady=6)
+        self.entry_addr_gas = ctk.CTkEntry(self.top_config_box, width=100, placeholder_text="e.g. D13")
+        self.entry_addr_gas.insert(0, "D13")
+        self.entry_addr_gas.grid(row=3, column=2, padx=15, pady=6)
+
+        ctk.CTkLabel(self.top_config_box, text="Part Count", font=ctk.CTkFont(size=13, weight="bold")).grid(row=4, column=0, padx=15, pady=6, sticky="w")
+        self.lbl_val_parts = ctk.CTkLabel(self.top_config_box, text="---", font=ctk.CTkFont(family="Courier", size=15, weight="bold"), text_color="#555555")
+        self.lbl_val_parts.grid(row=4, column=1, pady=6)
+        self.entry_addr_parts = ctk.CTkEntry(self.top_config_box, width=100, placeholder_text="e.g. D14")
+        self.entry_addr_parts.insert(0, "D14")
+        self.entry_addr_parts.grid(row=4, column=2, padx=15, pady=6)
+
+        
+        lbl_track_title = ctk.CTkLabel(self.right_panel, text="LIVE DATA TELEMETRY LOG VIEW", font=ctk.CTkFont(size=15, weight="bold"), text_color="#E74C3C")
+        lbl_track_title.pack(pady=(15, 5))
+
+        self.bottom_track_box = ctk.CTkScrollableFrame(self.right_panel, fg_color="#1E1E24", corner_radius=8, border_width=1, border_color="#2D2D35")
+        self.bottom_track_box.pack(fill="both", expand=True, padx=20, pady=5)
+        
+        self.bottom_track_box.grid_columnconfigure((0, 1, 2, 3, 4), weight=1, uniform="log_grid_col")
+        
+        ctk.CTkLabel(self.bottom_track_box, text="Date/Time", font=ctk.CTkFont(size=11, weight="bold"), text_color="#3B8ED0").grid(row=0, column=0, pady=6, sticky="ew")
+        ctk.CTkLabel(self.bottom_track_box, text="Volt Value", font=ctk.CTkFont(size=11, weight="bold"), text_color="#3B8ED0").grid(row=0, column=1, pady=6, sticky="ew")
+        ctk.CTkLabel(self.bottom_track_box, text="Current", font=ctk.CTkFont(size=11, weight="bold"), text_color="#3B8ED0").grid(row=0, column=2, pady=6, sticky="ew")
+        ctk.CTkLabel(self.bottom_track_box, text="Gas Read", font=ctk.CTkFont(size=11, weight="bold"), text_color="#3B8ED0").grid(row=0, column=3, pady=6, sticky="ew")
+        ctk.CTkLabel(self.bottom_track_box, text="Part Count", font=ctk.CTkFont(size=11, weight="bold"), text_color="#3B8ED0").grid(row=0, column=4, pady=6, sticky="ew")
+
+        
+        
+        self.btn_record = ctk.CTkButton(self.right_panel, text="RECORD VALUE", font=ctk.CTkFont(size=13, weight="bold"), height=38, fg_color="#E74C3C", hover_color="#C0392B", command=self.execute_record_snapshot)
+        self.btn_record.pack(fill="x", padx=20, pady=(5, 5))
+
+        
+        self.btn_database = ctk.CTkButton(self.right_panel, text="DATA BASE", font=ctk.CTkFont(size=13, weight="bold"), height=38, fg_color="#8E44AD", hover_color="#732D91", command=self.open_database_viewer)
+        self.btn_database.pack(fill="x", padx=20, pady=(5, 5))
+
+        
+        self.btn_report = ctk.CTkButton(self.right_panel, text="REPORT", font=ctk.CTkFont(size=13, weight="bold"), height=38, fg_color="#2980B9", hover_color="#1F618D", command=self.generate_excel_report)
+        self.btn_report.pack(fill="x", padx=20, pady=(5, 15))
+
+        self.write_backend_log("System Kernel Initialized. Ready for Modbus TCP remote link establishment.")
+        threading.Thread(target=self.continuous_live_polling_worker, daemon=True).start()
+
+
+    # DATABASE, REPORTING & LOGGING ENGINE
+   
+    def insert_into_mysql(self, timestamp, volts, current, gas, parts):
+        """Connects to MySQL, ensures the table exists, and inserts the snapshot."""
+        try:
+            connection = mysql.connector.connect(
+                host=self.db_host,
+                user=self.db_user,
+                password=self.db_password,
+                database=self.db_name
+            )
+            
+            cursor = connection.cursor()
+
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS telemetry_log (
+                    id INT AUTO_INCREMENT PRIMARY KEY,
+                    record_time DATETIME,
+                    voltage INT,
+                    current_amp INT,
+                    gas INT,
+                    part_count INT
+                )
+            """)
+
+            def parse_metric(val):
+                try: return int(val)
+                except ValueError: return 0
+
+            sql = "INSERT INTO telemetry_log (record_time, voltage, current_amp, gas, part_count) VALUES (%s, %s, %s, %s, %s)"
+            values = (timestamp, parse_metric(volts), parse_metric(current), parse_metric(gas), parse_metric(parts))
+            
+            cursor.execute(sql, values)
+            connection.commit()
+            
+            cursor.close()
+            connection.close()
+            return True
+
+        except mysql.connector.Error as err:
+            self.write_backend_log(f"DATABASE ERROR: Failed to connect or write to MySQL. Details: {err}")
+            return False
+
+    def open_database_viewer(self):
+        """Opens a dedicated window pulling historical data directly from MySQL."""
+        db_window = ctk.CTkToplevel(self)
+        db_window.title("MySQL Database Viewer - Permanent Records")
+        db_window.geometry("900x600")
+        db_window.grab_set() 
+
+        lbl_title = ctk.CTkLabel(db_window, text="PERMANENT DATABASE RECORDS", font=ctk.CTkFont(size=18, weight="bold"), text_color="#F1C40F")
+        lbl_title.pack(pady=15)
+
+        scroll_frame = ctk.CTkScrollableFrame(db_window, fg_color="#1E1E24", corner_radius=8, border_width=1, border_color="#2D2D35")
+        scroll_frame.pack(fill="both", expand=True, padx=20, pady=10)
+        
+       
+        scroll_frame.grid_columnconfigure((0, 1, 2, 3, 4, 5), weight=1, uniform="db_col")
+
+        headers = ["Log ID", "Timestamp", "Voltage", "Current", "Gas", "Part Count"]
+        for col, text in enumerate(headers):
+            ctk.CTkLabel(scroll_frame, text=text, font=ctk.CTkFont(size=12, weight="bold"), text_color="#3B8ED0").grid(row=0, column=col, pady=8, sticky="ew")
+
+        try:
+            connection = mysql.connector.connect(
+                host=self.db_host,
+                user=self.db_user,
+                password=self.db_password,
+                database=self.db_name
+            )
+            cursor = connection.cursor()
+            
+           
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS telemetry_log (
+                    id INT AUTO_INCREMENT PRIMARY KEY,
+                    record_time DATETIME,
+                    voltage INT,
+                    current_amp INT,
+                    gas INT,
+                    part_count INT
+                )
+            """)
+            
+           
+            cursor.execute("SELECT id, record_time, voltage, current_amp, gas, part_count FROM telemetry_log ORDER BY id DESC")
+            rows = cursor.fetchall()
+            
+            if not rows:
+                ctk.CTkLabel(scroll_frame, text="Database is currently empty. No records found.", font=ctk.CTkFont(size=13), text_color="#A9A9B4").grid(row=1, column=0, columnspan=6, pady=20)
+            else:
+                for row_idx, row_data in enumerate(rows, start=1):
+                    for col_idx, value in enumerate(row_data):
+                        ctk.CTkLabel(scroll_frame, text=str(value), font=ctk.CTkFont(family="Courier", size=13), text_color="#ECF0F1").grid(row=row_idx, column=col_idx, pady=4)
+                        
+            cursor.close()
+            connection.close()
+
+        except mysql.connector.Error as err:
+             ctk.CTkLabel(scroll_frame, text=f"MySQL Connection Error:\n{err}", font=ctk.CTkFont(size=13), text_color="#E74C3C").grid(row=1, column=0, columnspan=6, pady=20)
+
+   
+    def generate_excel_report(self):
+        """Fetches all MySQL records, prompts user for Excel save location, and asks for PDF."""
+        try:
+            connection = mysql.connector.connect(
+                host=self.db_host,
+                user=self.db_user,
+                password=self.db_password,
+                database=self.db_name
+            )
+            cursor = connection.cursor()
+            cursor.execute("SELECT id, record_time, voltage, current_amp, gas, part_count FROM telemetry_log ORDER BY id ASC")
+            rows = cursor.fetchall()
+            columns = [desc[0] for desc in cursor.description]
+            
+            cursor.close()
+            connection.close()
+
+            df = pd.DataFrame(rows, columns=columns)
+
+            if df.empty:
+                self.write_backend_log("REPORT ERROR: Database is empty. No records to export.")
+                return
+
+            timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+            default_filename = f"PLC_Telemetry_Report_{timestamp}.xlsx"
+
+          
+            filepath = filedialog.asksaveasfilename(
+                defaultextension=".xlsx",
+                initialfile=default_filename,
+                title="Save Excel Report As",
+                filetypes=[("Excel files", "*.xlsx"), ("All files", "*.*")]
+            )
+
+            if not filepath:
+                self.write_backend_log("REPORT CANCELED: Excel export aborted by user.")
+                return
+            
+            
+            df.to_excel(filepath, index=False)
+            self.write_backend_log(f"REPORT SUCCESS: Excel file saved to {filepath}")
+
+           
+            self.after(500, lambda: self.prompt_pdf_conversion(df, timestamp))
+
+        except Exception as err:
+            self.write_backend_log(f"REPORT ERROR: Failed to generate Excel. Details: {err}")
+
+    def prompt_pdf_conversion(self, df, timestamp):
+        """Creates a popup asking the user if they want to convert to PDF."""
+        popup = ctk.CTkToplevel(self)
+        popup.title("PDF Conversion")
+        popup.resizable(False, False)
+        popup.attributes("-topmost", True)
+        
+        popup_width = 380
+        popup_height = 160
+        
+        parent_x = self.winfo_x()
+        parent_y = self.winfo_y()
+        parent_w = self.winfo_width()
+        parent_h = self.winfo_height()
+        
+        target_x = parent_x + int((parent_w - popup_width) / 2)
+        target_y = parent_y + int((parent_h - popup_height) / 2)
+        
+        popup.geometry(f"{popup_width}x{popup_height}+{target_x}+{target_y}")
+        popup.grab_set() 
+
+        inner_panel = ctk.CTkFrame(popup, fg_color="#2A2A35", corner_radius=10)
+        inner_panel.pack(fill="both", expand=True, padx=12, pady=12)
+
+        lbl = ctk.CTkLabel(inner_panel, text="Excel generated!\nDo you want to convert the report to PDF?", font=ctk.CTkFont(size=13), text_color="#F1C40F")
+        lbl.pack(pady=(15, 10))
+
+        btn_row = ctk.CTkFrame(inner_panel, fg_color="transparent")
+        btn_row.pack(fill="x", pady=10)
+
+        def click_yes():
+            popup.destroy()
+            self.generate_pdf_report(df, timestamp)
+            
+        def click_no():
+            popup.destroy()
+
+        btn_yes = ctk.CTkButton(btn_row, text="Yes", width=100, fg_color="#2ECC71", hover_color="#27AE60", command=click_yes)
+        btn_yes.pack(side="left", expand=True, padx=10)
+
+        btn_no = ctk.CTkButton(btn_row, text="No", width=100, fg_color="#E74C3C", hover_color="#C0392B", command=click_no)
+        btn_no.pack(side="right", expand=True, padx=10)
+
+    def generate_pdf_report(self, df, timestamp):
+        """Generates a PDF file and prompts user for save location."""
+        try:
+            pdf = FPDF()
+            pdf.add_page()
+            
+           
+            pdf.set_font("Arial", 'B', 16)
+            pdf.cell(190, 10, txt="PLC Telemetry Record Report", ln=1, align='C')
+            
+           
+            pdf.set_font("Arial", '', 10)
+            pdf.cell(190, 10, txt=f"Generation Time: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}", ln=1, align='C')
+            pdf.ln(5)
+
+           
+            pdf.set_font("Arial", 'B', 10)
+            col_widths = [15, 45, 25, 30, 20, 30]
+            headers = ["Log ID", "Record Time", "Voltage", "Current", "Gas", "Part Count"]
+            
+            
+            total_width = sum(col_widths)
+            start_x = (210 - total_width) / 2
+            pdf.set_x(start_x)
+            
+            for i in range(len(headers)):
+                pdf.cell(col_widths[i], 10, txt=headers[i], border=1, align='C')
+            pdf.ln()
+
+           
+            pdf.set_font("Arial", '', 9)
+            for index, row in df.iterrows():
+                pdf.set_x(start_x)
+                pdf.cell(col_widths[0], 10, txt=str(row['id']), border=1, align='C')
+                pdf.cell(col_widths[1], 10, txt=str(row['record_time']), border=1, align='C')
+                pdf.cell(col_widths[2], 10, txt=str(row['voltage']), border=1, align='C')
+                pdf.cell(col_widths[3], 10, txt=str(row['current_amp']), border=1, align='C')
+                pdf.cell(col_widths[4], 10, txt=str(row['gas']), border=1, align='C')
+                pdf.cell(col_widths[5], 10, txt=str(row['part_count']), border=1, align='C')
+                pdf.ln()
+
+            default_pdf_name = f"PLC_Telemetry_Report_{timestamp}.pdf"
+
+         
+            filepath = filedialog.asksaveasfilename(
+                defaultextension=".pdf",
+                initialfile=default_pdf_name,
+                title="Save PDF Report As",
+                filetypes=[("PDF files", "*.pdf"), ("All files", "*.*")]
+            )
+
+            if not filepath:
+                self.write_backend_log("PDF CANCELED: PDF export aborted by user.")
+                return
+
+            pdf.output(filepath)
+            self.write_backend_log(f"PDF SUCCESS: PDF file saved to {filepath}")
+
+        except Exception as e:
+            self.write_backend_log(f"PDF FORMAT ERROR: Failed to create PDF. Details: {str(e)}")
+  
+
+    def execute_record_snapshot(self):
+        """Grabs instant live metrics data values, updates UI, and stores to MySQL."""
+        timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        row = self.record_row_counter
+        
+       
+        ctk.CTkLabel(self.bottom_track_box, text=timestamp, font=ctk.CTkFont(size=11), text_color="#BDC3C7").grid(row=row, column=0, pady=4)
+        ctk.CTkLabel(self.bottom_track_box, text=str(self.val_volts), font=ctk.CTkFont(family="Courier", size=12, weight="bold"), text_color="#2ECC71").grid(row=row, column=1, pady=4)
+        ctk.CTkLabel(self.bottom_track_box, text=str(self.val_current), font=ctk.CTkFont(family="Courier", size=12, weight="bold"), text_color="#2ECC71").grid(row=row, column=2, pady=4)
+        ctk.CTkLabel(self.bottom_track_box, text=str(self.val_gas), font=ctk.CTkFont(family="Courier", size=12, weight="bold"), text_color="#2ECC71").grid(row=row, column=3, pady=4)
+        ctk.CTkLabel(self.bottom_track_box, text=str(self.val_parts), font=ctk.CTkFont(family="Courier", size=12, weight="bold"), text_color="#2ECC71").grid(row=row, column=4, pady=4)
+        
+        self.record_row_counter += 1
+        
+        
+        db_success = self.insert_into_mysql(timestamp, self.val_volts, self.val_current, self.val_gas, self.val_parts)
+
+       
+        if db_success:
+            self.write_backend_log(f"Snapshot Saved to UI & MySQL Database. V:{self.val_volts} A:{self.val_current} G:{self.val_gas} P:{self.val_parts}")
+
+    def write_backend_log(self, message):
+        """Spawns a thread-safe, beautifully centered mini popup window containing details."""
+        timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        full_log_entry = f"[{timestamp}] {message}"
+        self.after(0, lambda: self.create_centered_popup(full_log_entry))
+
+    def create_centered_popup(self, text_message):
+        popup = ctk.CTkToplevel(self)
+        popup.title("HMI System Notification")
+        popup.resizable(False, False)
+        popup.attributes("-topmost", True)
+        
+        popup_width = 460
+        popup_height = 180
+        
+        parent_x = self.winfo_x()
+        parent_y = self.winfo_y()
+        parent_w = self.winfo_width()
+        parent_h = self.winfo_height()
+        
+        target_x = parent_x + int((parent_w - popup_width) / 2)
+        target_y = parent_y + int((parent_h - popup_height) / 2)
+        
+        popup.geometry(f"{popup_width}x{popup_height}+{target_x}+{target_y}")
+        popup.grab_set() 
+
+        inner_panel = ctk.CTkFrame(popup, fg_color="#2A2A35", corner_radius=10)
+        inner_panel.pack(fill="both", expand=True, padx=12, pady=12)
+
+        msg_label = ctk.CTkLabel(inner_panel, text=text_message, font=ctk.CTkFont(size=12), text_color="#2ECC71", wraplength=400, justify="center")
+        msg_label.pack(fill="both", expand=True, padx=15, pady=15)
+
+        btn_row = ctk.CTkFrame(inner_panel, fg_color="transparent")
+        btn_row.pack(fill="x", side="bottom", pady=10)
+
+        def click_ok(): popup.destroy()
+        
+        btn_ok = ctk.CTkButton(btn_row, text="Acknowledge", width=120, fg_color="#1F538D", hover_color="#163B65", command=click_ok)
+        btn_ok.pack(pady=5)
+
+    
+    # CORE METHOD ARCHITECTURE (UNTOUCHED)
+
+    def parse_address_to_modbus(self, address_str):
+        clean_addr = address_str.strip().upper()
+        match = re.match(r"^([DMWXY])(\d+)$", clean_addr)
+        if not match:
+            raise ValueError(f"Address format '{address_str}' invalid. Use standard formats like D100, X0, Y4, M10.")
+        
+        prefix, num_str = match.groups()
+        if prefix in ['X', 'Y']:
+            offset = int(num_str, 8)  
+        else:
+            offset = int(num_str)     
+        return prefix, offset
+
+    def toggle_connection(self):
+        if not self.is_connected:
+            ip = self.entry_ip.get().strip()
+            try:
+                port = int(self.entry_port.get().strip())
+            except ValueError:
+                self.write_backend_log("Frontend Error: Input conversion failed. Port must be numerical.")
+                return
+            
+            self.btn_connect.configure(state="disabled", text="Connecting...")
+            threading.Thread(target=self.async_connect, args=(ip, port), daemon=True).start()
+        else:
+            self.async_disconnect()
+
+    def async_connect(self, ip, port):
+        try:
+            self.plc = ModbusClient(host=ip, port=port, auto_open=True, timeout=2.0)
+            if self.plc.open():
+                self.is_connected = True
+                self.after(0, self.update_ui_connected_state)
+                self.write_backend_log(f"MODBUS SOCKET ESTABLISHED: Connected to remote station {ip}:{port}.")
+            else:
+                raise Exception("TCP connection handshake timed out or was refused by remote host.")
+        except Exception as error:
+            self.is_connected = False
+            self.after(0, lambda: self.btn_connect.configure(state="normal", text="Connect Link"))
+            self.write_backend_log(f"NETWORK EXCEPTION: Modbus Link Failed. Trace: {str(error)}")
+
+    def async_disconnect(self):
+        try:
+            if self.plc:
+                self.plc.close()
+            self.write_backend_log("MODBUS SOCKET TEARDOWN: Sockets closed explicitly.")
+        except Exception as error:
+            self.write_backend_log(f"TEARDOWN EXCEPTION: {str(error)}")
+        finally:
+            self.is_connected = False
+            self.update_ui_disconnected_state()
+
+    def update_ui_connected_state(self):
+        self.btn_connect.configure(state="normal", text="Disconnect", fg_color="#C0392B", hover_color="#962D22")
+        self.btn_read.configure(state="normal")
+        self.btn_write.configure(state="normal")
+        self.entry_ip.configure(state="disabled")
+        self.entry_port.configure(state="disabled")
+
+    def update_ui_disconnected_state(self):
+        self.btn_connect.configure(state="normal", text="Connect Link", fg_color="#2DB742", hover_color="#218C30")
+        self.btn_read.configure(state="disabled")
+        self.btn_write.configure(state="disabled")
+        self.entry_ip.configure(state="normal")
+        self.entry_port.configure(state="normal")
+        self.lbl_read_disp.configure(text="---", text_color="#A9A9B4")
+        
+        self.lbl_val_volts.configure(text="---", text_color="#555555")
+        self.lbl_val_current.configure(text="---", text_color="#555555")
+        self.lbl_val_gas.configure(text="---", text_color="#555555")
+        self.lbl_val_parts.configure(text="---", text_color="#555555")
+        self.val_volts = "---"
+        self.val_current = "---"
+        self.val_gas = "---"
+        self.val_parts = "---"
+
+        for label in self.live_box_labels.values():
+            label.configure(text="---", text_color="#555555")
+
+    def execute_read(self):
+        target_addr = self.entry_address.get().strip().upper()
+        if not target_addr:
+            self.write_backend_log("Frontend Validation Warning: Address register target is empty.")
+            return
+        threading.Thread(target=self.async_read_worker, args=(target_addr,), daemon=True).start()
+
+    def async_read_worker(self, address):
+        try:
+            prefix, target_offset = self.parse_address_to_modbus(address)
+            extracted_val = None
+            
+            if prefix == 'X':
+                response = self.plc.read_discrete_inputs(target_offset, 1)
+                if response is None: response = self.plc.read_coils(target_offset, 1)
+                if response is not None: extracted_val = 1 if response[0] else 0
+            elif prefix == 'Y':
+                response = self.plc.read_coils(target_offset, 1)
+                if response is not None: extracted_val = 1 if response[0] else 0
+            elif prefix == 'M':
+                response = self.plc.read_coils(target_offset + M_MODBUS_OFFSET, 1)
+                if response is not None: extracted_val = 1 if response[0] else 0
+            elif prefix in ['D', 'W']:
+                response = self.plc.read_holding_registers(target_offset, 1)
+                if response is not None: extracted_val = response[0]
+
+            if extracted_val is not None:
+                self.after(0, lambda: self.lbl_read_disp.configure(text=str(extracted_val), text_color="#2ECC71"))
+                self.write_backend_log(f"MODBUS READ SUCCESS: Target '{address}' evaluated to data value: {extracted_val}")
+            else:
+                raise ValueError("PLC returned empty frame. Verify exact target address exists.")
+        except Exception as error:
+            self.after(0, lambda: self.lbl_read_disp.configure(text="ERR", text_color="#E74C3C"))
+            self.write_backend_log(f"MODBUS TRANSACT FAILURE: Read operation on '{address}' dropped. Trace: {str(error)}")
+
+    def execute_write(self):
+        target_addr = self.entry_address.get().strip().upper()
+        raw_input = self.entry_write_val.get().strip()
+
+        if not target_addr or not raw_input:
+            self.write_backend_log("Frontend Validation Warning: Missing parameter input for target write.")
+            return
+        try:
+            value_to_write = int(raw_input)
+        except ValueError:
+            self.write_backend_log(f"Frontend Format Error: Input parameter '{raw_input}' cannot map to integer.")
+            return
+
+        threading.Thread(target=self.async_write_worker, args=(target_addr, value_to_write), daemon=True).start()
+
+    def async_write_worker(self, address, value):
+        try:
+            prefix, target_offset = self.parse_address_to_modbus(address)
+            success = False
+            bit_state = True if value != 0 else False
+
+            if prefix in ['X', 'Y']:
+                success = self.plc.write_single_coil(target_offset, bit_state)
+            elif prefix == 'M':
+                success = self.plc.write_single_coil(target_offset + M_MODBUS_OFFSET, bit_state)
+            elif prefix in ['D', 'W']:
+                success = self.plc.write_single_register(target_offset, value)
+
+            if success:
+                self.write_backend_log(f"MODBUS WRITE SUCCESS: Address '{address}' updated to value: {value}")
+            else:
+                raise Exception("The remote PLC station actively rejected the Modbus write frame.")
+        except Exception as error:
+            self.write_backend_log(f"MODBUS TRANSACT FAILURE: Write sequence on target '{address}' failed. Trace: {str(error)}")
+
+    # BACKGROUND CONTINUOUS TRACKING ENGINE
+  
+    def continuous_live_polling_worker(self):
+        """Thread-safe worker executing asynchronous looping operations over left/right arrays."""
+        while True:
+            if self.is_connected and self.plc:
+  
+                for target_address in self.tracking_ranges:
+                    if not self.is_connected: break
+                    try:
+                        prefix, target_offset = self.parse_address_to_modbus(target_address)
+                        current_value = None
+
+                        if prefix == 'X':
+                            res = self.plc.read_discrete_inputs(target_offset, 1)
+                            if res is None: res = self.plc.read_coils(target_offset, 1)
+                            if res is not None: current_value = 1 if res[0] else 0
+                        elif prefix == 'Y':
+                            res = self.plc.read_coils(target_offset, 1)
+                            if res is not None: current_value = 1 if res[0] else 0
+                        elif prefix == 'M':
+                            res = self.plc.read_coils(target_offset + M_MODBUS_OFFSET, 1)
+                            if res is not None: current_value = 1 if res[0] else 0
+                        elif prefix == 'D': 
+                            res = self.plc.read_holding_registers(target_offset, 1)
+                            if res is not None: current_value = res[0]
+
+                        if current_value is not None:
+                            self.after(0, lambda a=target_address, v=current_value: self.live_box_labels[a].configure(text=str(v), text_color="#2ECC71"))
+                        else:
+                            self.after(0, lambda a=target_address: self.live_box_labels[a].configure(text="?", text_color="#E74C3C"))
+                    except:
+                        pass
+
+               
+                custom_targets = {
+                    'volts': self.entry_addr_volts.get().strip(),
+                    'current': self.entry_addr_current.get().strip(),
+                    'gas': self.entry_addr_gas.get().strip(),
+                    'parts': self.entry_addr_parts.get().strip()
+                }
+                
+                for key, address in custom_targets.items():
+                    if not self.is_connected: break
+                    if not address: continue
+                    try:
+                        prefix, target_offset = self.parse_address_to_modbus(address)
+                        val = None
+                        
+                        if prefix == 'X':
+                            res = self.plc.read_discrete_inputs(target_offset, 1)
+                            if res is None: res = self.plc.read_coils(target_offset, 1)
+                            if res is not None: val = 1 if res[0] else 0
+                        elif prefix == 'Y':
+                            res = self.plc.read_coils(target_offset, 1)
+                            if res is not None: val = 1 if res[0] else 0
+                        elif prefix == 'M':
+                            res = self.plc.read_coils(target_offset + M_MODBUS_OFFSET, 1)
+                            if res is not None: val = 1 if res[0] else 0
+                        elif prefix in ['D', 'W']:
+                            res = self.plc.read_holding_registers(target_offset, 1)
+                            if res is not None: val = res[0]
+                            
+                        if val is not None:
+                            if key == 'volts':
+                                self.val_volts = val
+                                self.after(0, lambda v=val: self.lbl_val_volts.configure(text=str(v), text_color="#2ECC71"))
+                            elif key == 'current':
+                                self.val_current = val
+                                self.after(0, lambda v=val: self.lbl_val_current.configure(text=str(v), text_color="#2ECC71"))
+                            elif key == 'gas':
+                                self.val_gas = val
+                                self.after(0, lambda v=val: self.lbl_val_gas.configure(text=str(v), text_color="#2ECC71"))
+                            elif key == 'parts':
+                                self.val_parts = val
+                                self.after(0, lambda v=val: self.lbl_val_parts.configure(text=str(v), text_color="#2ECC71"))
+                            else:
+                                raise ValueError()
+                    except:
+                        if key == 'volts': self.after(0, lambda: self.lbl_val_volts.configure(text="?", text_color="#E74C3C"))
+                        elif key == 'current': self.after(0, lambda: self.lbl_val_current.configure(text="?", text_color="#E74C3C"))
+                        elif key == 'gas': self.after(0, lambda: self.lbl_val_gas.configure(text="?", text_color="#E74C3C"))
+                        elif key == 'parts': self.after(0, lambda: self.lbl_val_parts.configure(text="?", text_color="#E74C3C"))
+            time.sleep(1.0)
+
+if __name__ == "__main__":
+    app = PLCHMIApp()
+    app.mainloop()
